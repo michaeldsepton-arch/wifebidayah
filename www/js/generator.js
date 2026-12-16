@@ -462,5 +462,17 @@ const Generator = (() => {
     };
   }
 
-  return { generate, byId, resolvePreferred };
+  // Builds a fresh block for a single exercise outside the normal full-workout
+  // generation flow — used when she swaps to a different ladder rung mid-
+  // workout and the in-progress session's remaining steps need rebuilding
+  // around the new exercise, keeping the same set/rest structure it already
+  // had planned. Shares makeBlock so suggested weight, overload notes, rep
+  // targets and hold-capability-test logic all work exactly like normal
+  // generation would for this exercise.
+  function rebuildBlock(ex, sets, restSec, state) {
+    const band = tierBand(state.progress.difficultyTier);
+    return makeBlock(ex, sets, restSec, state.progress.difficultyTier, band.repTempo, state);
+  }
+
+  return { generate, byId, resolvePreferred, rebuildBlock };
 })();

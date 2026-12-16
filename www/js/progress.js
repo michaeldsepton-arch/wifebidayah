@@ -74,9 +74,24 @@ const Progress = (() => {
   // sessions left than days left to fit them in) — when the week's target is already
   // out of reach it says so plainly and reframes around just today, instead of
   // pretending today alone can cover several missed sessions.
+  // Has she already finished a session today? The home-screen banner was
+  // purely weekly-target math — "2/4 done this week" — with no idea whether
+  // TODAY specifically was already handled, so right after finishing a
+  // workout it could still say "Got 30 min today?" as if nothing happened.
+  function doneToday(state) {
+    const today = stripTime(new Date());
+    return state.history.some(h => stripTime(new Date(h.date)).getTime() === today.getTime());
+  }
+
   function morningMessage(state) {
     if (state.settings.pauseMode) {
       return { title: 'Program paused', body: "You've paused your routine — no pressure this week. Resume any time from Settings." };
+    }
+    if (doneToday(state)) {
+      const wp = weekProgress(state);
+      return wp.remaining === 0
+        ? { title: `Done for today 🎉`, body: `Nice work — and that wraps up ${wp.done}/${wp.target} for the week too.` }
+        : { title: `Done for today 🎉`, body: `Great session — ${wp.done}/${wp.target} this week, ${wp.remaining} more whenever you're ready.` };
     }
     const wp = weekProgress(state);
     if (wp.remaining === 0) {

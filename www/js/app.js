@@ -306,6 +306,10 @@ const App = (() => {
         goToWorkoutTab();
       } else {
         renderHome();
+        // localStorage had nothing — double-check the durable native copy in
+        // case this is a fresh process after a task-switcher kill that lost
+        // localStorage's last write (see restoreActiveSessionFromNativeIfNeeded).
+        restoreActiveSessionFromNativeIfNeeded();
       }
       Notify.refreshSchedule(Store.get());
     }
@@ -479,6 +483,11 @@ const App = (() => {
   // only once the stale plan happens to get completed.
   function workoutIsValid(w, state) {
     if (!w || !w.warmup || !w.blocks || !w.cooldown) return false;
+    // Circuit/rounds workouts are permanently disabled (she doesn't like them)
+    // — but a pending or in-progress one generated before that change could
+    // still be sitting in storage. Treat it as invalid so it gets regenerated
+    // as a normal sets workout instead of silently being reused.
+    if (w.type === 'circuit') return false;
     const ids = [
       ...w.warmup.map(x => x.id),
       ...w.blocks.map(x => x.exerciseId),
@@ -810,16 +819,86 @@ const App = (() => {
     $('ladderModal').style.display = 'flex';
   }
 
-  // Note: this only changes the rung used the NEXT time this move is generated into
-  // a workout — it deliberately never touches the in-progress session (session.steps
-  // was already built from whatever rung was active when the workout started), so
-  // picking a new rung mid-set never disrupts a running timer or a half-typed rep
-  // entry on the step she's currently doing.
+  // Saves the rung as the default for next time this move comes up, AND swaps
+  // it into the workout she's doing right now (see swapCurrentExerciseForRung
+  // below) — picking an easier or harder version mid-exercise almost always
+  // means "switch right now," not "remember this for next time."
   function selectLadderRung(ladderId, rungId, rungs) {
     Store.set(s => Progress.setLadderRung(s, ladderId, rungId));
-    closeLadderModal();
     const picked = (rungs || []).find(r => r.id === rungId);
-    showToast(picked ? `Starting with ${picked.name} next time this move comes up.` : 'Got it — applies next time this move comes up.');
+    // Swap it into the workout she's actually doing right now, not just future
+    // sessions — picking an easier (or harder) version mid-workout almost
+    // always means "switch right now," and leaving the current exercise
+    // untouched (the old behavior) looked like the button did nothing.
+    const swapped = picked ? swapCurrentExerciseForRung(picked) : false;
+    closeLadderModal();
+    if (swapped) {
+      showToast(`Switched to ${picked.name} for the rest of this workout (and next time too).`);
+    } else {
+      showToast(picked ? `Starting with ${picked.name} next time this move comes up.` : 'Got it — applies next time this move comes up.');
+    }
+  }
+
+  // Rebuilds the CURRENT exercise's remaining steps (from whatever step she's
+  // on right now, onward) around the newly-picked ladder rung — sets she's
+  // already finished keep their own recordings untouched, same as every other
+  // "don't lose what's already logged" guarantee elsewhere in the player.
+  function swapCurrentExerciseForRung(picked) {
+    if (!session) return false;
+    const step = session.steps[session.idx];
+    if (!step || !step.exerciseId) return false;
+    const oldExId = step.exerciseId;
+    if (oldExId === picked.id) return false; // already on this rung
+
+    // Find this exercise occurrence's full span in session.steps, so we only
+    // touch ITS steps — not an unrelated later exercise that happens to share
+    // the same id (shouldn't normally happen, but don't risk it).
+    let start = session.idx;
+    while (start > 0) {
+      const prev = session.steps[start - 1];
+      const prevBelongs = (prev.phase === 'work' && prev.exerciseId === oldExId) || prev.phase === 'rest';
+      if (!prevBelongs) break;
+      // A 'rest' step only belongs to this run if it sits between two 'work'
+      // steps of this exercise — mirrors the check playerBack() already uses.
+      if (prev.phase === 'rest' && !(session.steps[start - 2] && session.steps[start - 2].phase === 'work' && session.steps[start - 2].exerciseId === oldExId)) break;
+      start--;
+    }
+    let end = session.idx;
+    while (end < session.steps.length) {
+      const s = session.steps[end];
+      if (s.phase !== 'work' && s.phase !== 'rest') break;
+      if (s.phase === 'work' && s.exerciseId !== oldExId) break;
+      end++;
+    }
+
+    // Total sets + rest duration for this exercise as already planned, so the
+    // swap keeps the same workout structure — just a different move filling it.
+    const workStepInRun = session.steps.slice(start, end).find(s => s.phase === 'work');
+    const restStepInRun = session.steps.slice(start, end).find(s => s.phase === 'rest');
+    if (!workStepInRun) return false;
+    const totalSets = workStepInRun.totalSets;
+    const restSec = restStepInRun ? restStepInRun.duration : 30;
+
+    const newBlock = Generator.rebuildBlock(picked, totalSets, restSec, Store.get());
+    const freshSteps = stepsForBlock(newBlock);
+
+    // Preserve every step up to (not including) the current one exactly as
+    // it was — those sets are already done and logged. From the current step
+    // onward, swap in the rebuilt sequence for however many sets remain.
+    const doneCount = session.idx - start; // steps of this exercise already behind her
+    const replacement = freshSteps.slice(doneCount);
+    session.steps = [
+      ...session.steps.slice(0, session.idx),
+      ...replacement,
+      ...session.steps.slice(end),
+    ];
+    // Any stepEntries recorded for the OLD steps at indices >= session.idx no
+    // longer correspond to anything real (different exercise now) — drop them.
+    Object.keys(session.stepEntries).forEach(k => { if (+k >= session.idx) delete session.stepEntries[k]; });
+    clearInterval(timerId); timerId = null;
+    session.editingStepIdx = null;
+    renderStep();
+    return true;
   }
 
   function closeLadderModal() { $('ladderModal').style.display = 'none'; }
@@ -855,48 +934,61 @@ const App = (() => {
   }
 
   // ---------------- PLAYER ----------------
+  function workStep(block, setIndex, totalSets, side) {
+    return {
+      phase:'work', name:block.name, cue:block.cue, pattern:block.pattern,
+      images: block.images || [], video: block.video || null, steps: block.steps || [],
+      timeBased: block.timeBased, duration: block.workSec,
+      isCapabilityTest: !!block.isCapabilityTest,
+      reps: block.reps, repTarget: block.repTarget,
+      trackWeight: block.trackWeight, suggestedWeightKg: block.suggestedWeightKg,
+      overloadNote: block.overloadNote,
+      setIndex, totalSets, exerciseId: block.exerciseId,
+      side: side || null, // 'left' | 'right' | null — see isPerSide below
+    };
+  }
+
+  // "10 per side", "8-10 per side" etc. mean one set is really two separate
+  // sets — left arm/leg, then right — not one combined set. Every per-side
+  // move in this app's data is self-paced entry mode (no running timer), so
+  // this is a pure step-count change: push two consecutive work steps instead
+  // of one, no rest between them (same as how left/right would naturally
+  // happen back-to-back) and no change to time-budget math.
+  // A per-side HOLD (Side Plank, Knee Side Plank) is flagged explicitly via
+  // block.perSide instead of the reps-string pattern match, since a timed
+  // hold has no reps string — its "set" was being counted as one single
+  // timed hold covering both sides at once, when it should be a genuine
+  // left hold AND a genuine right hold per set.
+  function isPerSide(block) { return /per side/i.test(block.reps || '') || !!block.perSide; }
+
+  function pushWorkSteps(steps, block, setIndex, totalSets) {
+    if (isPerSide(block)) {
+      steps.push(workStep(block, setIndex, totalSets, 'left'));
+      steps.push(workStep(block, setIndex, totalSets, 'right'));
+    } else {
+      steps.push(workStep(block, setIndex, totalSets));
+    }
+  }
+
+  // All of one block's sets, with a Rest step between (not after) each —
+  // reusable both by buildSteps() for a whole workout and by
+  // swapCurrentExerciseForRung() to rebuild just one exercise's remaining
+  // steps mid-workout when she switches to a different ladder rung.
+  function stepsForBlock(block) {
+    const steps = [];
+    for (let s = 1; s <= block.sets; s++) {
+      pushWorkSteps(steps, block, s, block.sets);
+      if (s < block.sets) steps.push({ phase:'rest', name:'Rest', nextName: block.name, nextId: block.exerciseId, cue:'Catch your breath, shake it out.', images: block.images||[], video: block.video||null, pattern: block.pattern, timeBased:true, duration: block.restSec });
+    }
+    return steps;
+  }
+
   // Builds the full step-by-step sequence. 'work' steps that are timeBased (true
   // holds like planks/wall-sits) still get a running timer; every other 'work' step
   // (reps, or reps+weight) carries no timer at all — the player shows a reps/weight
   // entry form and a "Finished Set" button instead (item #15/#16).
   function buildSteps(workout) {
     const steps = [];
-
-    function workStep(block, setIndex, totalSets, side) {
-      return {
-        phase:'work', name:block.name, cue:block.cue, pattern:block.pattern,
-        images: block.images || [], video: block.video || null, steps: block.steps || [],
-        timeBased: block.timeBased, duration: block.workSec,
-        isCapabilityTest: !!block.isCapabilityTest,
-        reps: block.reps, repTarget: block.repTarget,
-        trackWeight: block.trackWeight, suggestedWeightKg: block.suggestedWeightKg,
-        overloadNote: block.overloadNote,
-        setIndex, totalSets, exerciseId: block.exerciseId,
-        side: side || null, // 'left' | 'right' | null — see isPerSide below
-      };
-    }
-
-    // "10 per side", "8-10 per side" etc. mean one set is really two separate
-    // sets — left arm/leg, then right — not one combined set. Every per-side
-    // move in this app's data is self-paced entry mode (no running timer), so
-    // this is a pure step-count change: push two consecutive work steps instead
-    // of one, no rest between them (same as how left/right would naturally
-    // happen back-to-back) and no change to time-budget math.
-    // A per-side HOLD (Side Plank, Knee Side Plank) is flagged explicitly via
-    // block.perSide instead of the reps-string pattern match, since a timed
-    // hold has no reps string — its "set" was being counted as one single
-    // timed hold covering both sides at once, when it should be a genuine
-    // left hold AND a genuine right hold per set.
-    function isPerSide(block) { return /per side/i.test(block.reps || '') || !!block.perSide; }
-
-    function pushWorkSteps(block, setIndex, totalSets) {
-      if (isPerSide(block)) {
-        steps.push(workStep(block, setIndex, totalSets, 'left'));
-        steps.push(workStep(block, setIndex, totalSets, 'right'));
-      } else {
-        steps.push(workStep(block, setIndex, totalSets));
-      }
-    }
 
     // No "Get ready" interstitial between moves — it was an extra screen with
     // nothing to actually do, so one exercise now leads straight into the next.
@@ -910,7 +1002,7 @@ const App = (() => {
       const rounds = workout.blocks[0].sets;
       for (let r = 1; r <= rounds; r++) {
         workout.blocks.forEach((block, i) => {
-          pushWorkSteps(block, r, rounds);
+          pushWorkSteps(steps, block, r, rounds);
           const lastInRound = i === workout.blocks.length - 1;
           if (lastInRound && r < rounds) {
             const upNext = workout.blocks[0];
@@ -920,10 +1012,7 @@ const App = (() => {
       }
     } else {
       workout.blocks.forEach((block) => {
-        for (let s=1; s<=block.sets; s++) {
-          pushWorkSteps(block, s, block.sets);
-          if (s < block.sets) steps.push({ phase:'rest', name:'Rest', nextName: block.name, nextId: block.exerciseId, cue:'Catch your breath, shake it out.', images: block.images||[], video: block.video||null, pattern: block.pattern, timeBased:true, duration: block.restSec });
-        }
+        steps.push(...stepsForBlock(block));
       });
     }
 
@@ -1120,41 +1209,91 @@ const App = (() => {
   // launch means a reinstall (or Android just killing the app in the
   // background) picks back up exactly where she left off.
   const ACTIVE_SESSION_KEY = 'wfa.activeSession.v1';
+
+  // Native, SharedPreferences-backed storage (not the WebView's localStorage).
+  // Swiping the app away from the task switcher kills the process immediately —
+  // WebView's localStorage writes are batched internally and flushed to disk on
+  // its own schedule, so a write made moments before that kill can be lost even
+  // though setItem() already "returned". Writes through the Capacitor bridge
+  // cross into native code right away and land in Android's own prefs file,
+  // which survives a process kill. We mirror every snapshot to both: localStorage
+  // stays as the instant, synchronous fast-path (tab switches, same-process
+  // resumes), and Preferences is the durable backup consulted when localStorage
+  // comes back empty after a real restart.
+  const NativePrefs = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences;
+
   function persistSession() {
     try {
-      if (!session || session.isTutorialDemo) { localStorage.removeItem(ACTIVE_SESSION_KEY); return; }
-      localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify({
+      if (!session || session.isTutorialDemo) {
+        localStorage.removeItem(ACTIVE_SESSION_KEY);
+        if (NativePrefs) NativePrefs.remove({ key: ACTIVE_SESSION_KEY }).catch(() => {});
+        return;
+      }
+      const payload = JSON.stringify({
         workout: session.workout,
         idx: session.idx,
         feedback: session.feedback,
         startedAt: session.startedAt,
         completedExerciseIds: Array.from(session.completedExerciseIds),
         stepEntries: session.stepEntries,
-      }));
+      });
+      localStorage.setItem(ACTIVE_SESSION_KEY, payload);
+      if (NativePrefs) NativePrefs.set({ key: ACTIVE_SESSION_KEY, value: payload }).catch(() => {});
     } catch (e) { /* storage full or unavailable — losing the snapshot isn't fatal */ }
   }
 
   function clearPersistedSession() {
     try { localStorage.removeItem(ACTIVE_SESSION_KEY); } catch (e) {}
+    if (NativePrefs) NativePrefs.remove({ key: ACTIVE_SESSION_KEY }).catch(() => {});
+  }
+
+  function sessionFromSnapshot(snap) {
+    if (!snap || !snap.workout || !Array.isArray(snap.workout.blocks)) return null;
+    // A circuit/rounds session from before that format was disabled — don't
+    // resurrect it. Anything she'd already logged in it is safe regardless
+    // (recorded straight to exercisePerf/history as each set was finished,
+    // same as always), only the "which step was I on" resume is dropped.
+    if (snap.workout.type === 'circuit') return null;
+    const built = {
+      workout: snap.workout,
+      steps: buildSteps(snap.workout),
+      idx: snap.idx || 0,
+      feedback: snap.feedback || null,
+      startedAt: snap.startedAt || Date.now(),
+      completedExerciseIds: new Set(snap.completedExerciseIds || []),
+      stepEntries: snap.stepEntries || {},
+    };
+    return built.idx < built.steps.length ? built : null;
   }
 
   function restoreActiveSession() {
     try {
       const raw = localStorage.getItem(ACTIVE_SESSION_KEY);
       if (!raw) return false;
-      const snap = JSON.parse(raw);
-      if (!snap || !snap.workout || !Array.isArray(snap.workout.blocks)) return false;
-      session = {
-        workout: snap.workout,
-        steps: buildSteps(snap.workout),
-        idx: snap.idx || 0,
-        feedback: snap.feedback || null,
-        startedAt: snap.startedAt || Date.now(),
-        completedExerciseIds: new Set(snap.completedExerciseIds || []),
-        stepEntries: snap.stepEntries || {},
-      };
-      return session.idx < session.steps.length;
+      const built = sessionFromSnapshot(JSON.parse(raw));
+      if (!built) { localStorage.removeItem(ACTIVE_SESSION_KEY); return false; }
+      session = built;
+      return true;
     } catch (e) { return false; }
+  }
+
+  // Fallback for when localStorage came back empty on launch (the process was
+  // killed before its write reached disk) but the native copy survived. Async,
+  // so it's checked right after the normal synchronous restore/home render —
+  // if it finds a session, it switches straight into the workout tab a beat
+  // later rather than leaving her stranded on the home screen.
+  function restoreActiveSessionFromNativeIfNeeded() {
+    if (!NativePrefs || session) return;
+    NativePrefs.get({ key: ACTIVE_SESSION_KEY }).then((res) => {
+      if (session || !res || !res.value) return;
+      const built = sessionFromSnapshot(JSON.parse(res.value));
+      if (!built) { NativePrefs.remove({ key: ACTIVE_SESSION_KEY }).catch(() => {}); return; }
+      session = built;
+      persistSession();
+      const workoutTab = $('workoutTabBtn');
+      if (workoutTab) workoutTab.style.display = '';
+      goToWorkoutTab();
+    }).catch(() => {});
   }
 
   function subLabel(step) {
