@@ -504,6 +504,24 @@ const App = (() => {
         if (resolved && resolved.id !== b.exerciseId) return false;
       }
     }
+
+    // Same kind of drift, different shape: a plan generated before the warmup/
+    // cooldown-targeting logic existed (or from a build that had a bug in it)
+    // can still have its original, essentially-random warmup and stretches —
+    // nothing about its ids or ladder rungs is wrong, so none of the checks
+    // above catch it, and it would otherwise sit there unrelated to today's
+    // actual exercises until she happens to finish or reroll it. Re-check that
+    // at least one saved warmup/cooldown pick actually targets a pattern this
+    // plan trains, whenever the pool has one that could.
+    const trained = [...new Set(w.blocks.map(b => b.pattern))];
+    const poolHasMatch = (pool) => pool.some(x => x.targets && x.targets.some(t => trained.includes(t)));
+    const picksAreRelated = (picks, pool) => {
+      if (!poolHasMatch(pool)) return true; // nothing in the pool could target this — not a sign of staleness
+      return (picks || []).some(x => x.targets && x.targets.some(t => trained.includes(t)));
+    };
+    if (!picksAreRelated(w.warmup, WARMUPS)) return false;
+    if (!picksAreRelated(w.cooldown, COOLDOWNS)) return false;
+
     return true;
   }
 
